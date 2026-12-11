@@ -42,3 +42,7 @@ test/gromacs/**/*1
 #test/gromacs/**/*mdp
 
 _perf_test/*
+
+# benchmark environments
+benchmarks/neighborlist_comparison/jlenv/
+benchmarks/neighborlist_comparison/pyenv/

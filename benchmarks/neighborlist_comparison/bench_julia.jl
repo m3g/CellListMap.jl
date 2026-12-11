@@ -1,6 +1,7 @@
 # Neighbor list benchmarks of Julia packages (periodic cubic boxes).
 # Usage: julia -t <nthreads> bench_julia.jl <output.json> [package,package,...]
-# Results are merged into <output.json> after each package.
+# Results are merged into <output.json> after each package. The packages of `extra` below are
+# alternative implementations, which are only run when named explicitly.
 using CellListMap, NearestNeighbors, PointNeighbors, StaticArrays, JSON3, Random, Pkg
 
 const cfg = JSON3.read(read(joinpath(@__DIR__, "common_sizes.json"), String))
@@ -22,8 +23,10 @@ function run_celllistmap(x, L)
     return length(nb)
 end
 
-function nn_chunk(kdtree, x, L, irange)
-    ptree = PeriodicTree(kdtree, SVector(0.0, 0.0, 0.0), SVector(L, L, L))
+# Queries of a PeriodicTree are thread-safe since NearestNeighbors 1.0 (the deduplication
+# buffer is no longer part of the tree), so one tree is shared by every chunk. Building one
+# per chunk costs an O(N) validation of the data of the tree in each of them.
+function nn_chunk(ptree, x, L, irange)
     out = Tuple{Int,Int,Float64}[]
     idxs = Int[]
     for i in irange
@@ -37,12 +40,12 @@ function nn_chunk(kdtree, x, L, irange)
 end
 
 function run_nearestneighbors(x, L)
-    kdtree = KDTree(x)
+    ptree = PeriodicTree(KDTree(x), SVector(0.0, 0.0, 0.0), SVector(L, L, L))
     if !parallel
-        return length(nn_chunk(kdtree, x, L, eachindex(x)))
+        return length(nn_chunk(ptree, x, L, eachindex(x)))
     end
     chunks = Iterators.partition(eachindex(x), cld(length(x), 8 * Threads.nthreads()))
-    tasks = [Threads.@spawn nn_chunk(kdtree, x, L, c) for c in chunks]
+    tasks = [Threads.@spawn nn_chunk(ptree, x, L, c) for c in chunks]
     return length(reduce(vcat, fetch.(tasks)))
 end
 
@@ -62,10 +65,47 @@ function run_pointneighbors(x, L)
     return length(reduce(vcat, lists))
 end
 
+# `inrange_pairs` is a dual-tree search for all pairs of a tree, which is much faster than the
+# loop above, but is not supported for a `PeriodicTree`. Periodicity can be
+# recovered by replicating the particles closer than the cutoff to a boundary as periodic images and
+# searching the resulting non-periodic tree. It gives the same pairs, but was slower than the loop.
+function run_nearestneighbors_ghost(x, L)
+    n = length(x)
+    xg = copy(x)
+    orig = collect(1:n)
+    for i in 1:n
+        p = x[i]
+        s = ntuple(d -> p[d] < cutoff ? 1 : (p[d] > L - cutoff ? -1 : 0), 3)
+        all(iszero, s) && continue
+        for ax in (s[1] == 0 ? (0,) : (0, s[1])), ay in (s[2] == 0 ? (0,) : (0, s[2])), az in (s[3] == 0 ? (0,) : (0, s[3]))
+            (ax == 0 && ay == 0 && az == 0) && continue
+            push!(xg, p + L * SVector(ax, ay, az))
+            push!(orig, i)
+        end
+    end
+    out = Tuple{Int,Int,Float64}[]
+    for (a, b) in inrange_pairs(KDTree(xg), cutoff)
+        i, j = orig[a], orig[b]
+        i == j && continue
+        if a <= n && b <= n # both real
+            push!(out, (min(i, j), max(i, j), pdist(x[i], x[j], L)))
+        elseif a <= n || b <= n # real-image: keep the copy in which the real particle comes first
+            i, j = a <= n ? (i, j) : (j, i)
+            i < j && push!(out, (i, j, pdist(x[i], x[j], L)))
+        end
+    end
+    return length(out)
+end
+
 const competitors = [
     "CellListMap" => (run_celllistmap, pkgversion_str(CellListMap)),
     "NearestNeighbors" => (run_nearestneighbors, pkgversion_str(NearestNeighbors)),
     "PointNeighbors" => (run_pointneighbors, pkgversion_str(PointNeighbors)),
+]
+
+# alternative implementations, not plotted: run only when named in the third argument
+const extra = [
+    "NearestNeighborsGhost" => (run_nearestneighbors_ghost, pkgversion_str(NearestNeighbors)),
 ]
 
 function timeit(f, x, L)
@@ -82,7 +122,7 @@ end
 function main(outfile, selected)
     rng = Xoshiro(321)
     results = isfile(outfile) ? JSON3.read(read(outfile, String), Dict{String,Any}) : Dict{String,Any}()
-    for (name, (f, ver)) in competitors
+    for (name, (f, ver)) in vcat(competitors, extra)
         name in selected || continue
         f(30.0 .* rand(rng, SVector{3,Float64}, 3000), 30.0) # compile (box side must exceed 2*cutoff)
         res = Dict{String,Any}("version" => ver, "cd" => [], "cv" => [])
