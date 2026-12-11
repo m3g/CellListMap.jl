@@ -16,7 +16,10 @@ jobs:
     strategy:
       matrix:
         version:
-          - '1.10.0'
+          # The oldest supported minor version, at its latest patch: the binaries of
+          # 1.10.0 cannot be loaded on current runners, because their libopenlibm.so
+          # requires an executable stack.
+          - '1.10'
     steps:
       - uses: actions/checkout@v4
       - uses: julia-actions/setup-julia@v3
